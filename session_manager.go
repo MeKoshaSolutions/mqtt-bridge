@@ -327,6 +327,33 @@ func (sm *SessionManager) startCleanupTask(interval time.Duration) {
 	}()
 }
 
+// RegisterSuspendWaiter registers a channel to receive suspend acknowledgments.
+func (sm *SessionManager) RegisterSuspendWaiter(sessionID string) (chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	sm.sessionSuspendedChanMapMu.Lock()
+	sm.sessionSuspendedChanMap[sessionID] = ch
+	sm.sessionSuspendedChanMapMu.Unlock()
+	return ch, func() {
+		sm.sessionSuspendedChanMapMu.Lock()
+		delete(sm.sessionSuspendedChanMap, sessionID)
+		sm.sessionSuspendedChanMapMu.Unlock()
+	}
+}
+
+// NotifySuspendAck signals a pending suspend waiter.
+func (sm *SessionManager) NotifySuspendAck(sessionID string) {
+	sm.sessionSuspendedChanMapMu.RLock()
+	ch, exists := sm.sessionSuspendedChanMap[sessionID]
+	sm.sessionSuspendedChanMapMu.RUnlock()
+	if !exists {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
 // Close stops the session manager and cleans up resources
 func (sm *SessionManager) Close() {
 	sm.cancel()
@@ -463,7 +490,7 @@ func (sm *SessionManager) HandleLifecycleMessage(payload []byte, topic string) {
 				zap.String("sessionID", sessionID))
 		}
 
-		sm.SuspendSession(sessionID, "")
+		sm.NotifySuspendAck(sessionID)
 
 	case resumeAckMsg:
 		if len(msgParts) < 2 {

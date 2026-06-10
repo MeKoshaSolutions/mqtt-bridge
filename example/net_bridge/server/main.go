@@ -19,36 +19,28 @@ func main() {
 	logger, _ := zap.NewDevelopment()
 	defer logger.Sync()
 
-	// Create MQTT client
-	opts := mqtt.NewClientOptions().
-		AddBroker("tcp://localhost:1883").
-		SetClientID("echo-net-server")
-
+	opts := bridge.DefaultMQTTClientOptions("tcp://localhost:1883", "echo-net-server")
 	mqttClient := mqtt.NewClient(opts)
 	token := mqttClient.Connect()
-	if token.Wait() && token.Error() != nil {
-		log.Fatal("Failed to connect to MQTT broker:", token.Error())
+	if err := bridge.WaitMQTTToken(token); err != nil {
+		log.Fatal("Failed to connect to MQTT broker:", err)
 	}
 	defer mqttClient.Disconnect(0)
 
-	// Create network bridge
 	netBridge := bridge.NewMQTTNetBridge(mqttClient, "echo-service", bridge.WithLogger(logger))
 
-	// Create gRPC server with timeout options
 	grpcServer := grpc.NewServer()
-
-	// Create gRPC server using the network bridge
 	echoServer := echo.NewEchoServer()
 	echo.RegisterEchoServiceServer(grpcServer, echoServer)
 	reflection.Register(grpcServer)
 
 	go grpcServer.Serve(netBridge)
 
-	// Wait for interrupt signal
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
 
 	logger.Info("Shutting down server...")
+	grpcServer.GracefulStop()
 	netBridge.Close()
 }

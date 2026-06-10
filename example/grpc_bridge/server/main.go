@@ -14,31 +14,28 @@ import (
 )
 
 func main() {
-	// Create logger
 	logger, _ := zap.NewDevelopment()
 	defer logger.Sync()
 
-	// Create MQTT client
-	opts := mqtt.NewClientOptions().
-		AddBroker("tcp://localhost:1883").
-		SetClientID("echo-server")
-
+	opts := bridge.DefaultMQTTClientOptions("tcp://localhost:1883", "echo-server")
 	mqttClient := mqtt.NewClient(opts)
 	token := mqttClient.Connect()
-	if token.Wait() && token.Error() != nil {
-		logger.Fatal("Failed to connect to MQTT broker", zap.Error(token.Error()))
+	if err := bridge.WaitMQTTToken(token); err != nil {
+		logger.Fatal("Failed to connect to MQTT broker", zap.Error(err))
 	}
 	defer mqttClient.Disconnect(0)
 
-	// Create bridge
-	bridge := bridge.NewMQTTBridge(mqttClient, logger, 30*time.Second)
+	mqttBridge := bridge.NewMQTTBridge(mqttClient, logger, 30*time.Minute,
+		bridge.WithGRPCTimeout(30*time.Minute),
+	)
+	if err := mqttBridge.Close(); err != nil {
+		logger.Warn("Bridge close completed with errors", zap.Error(err))
+	}
 
-	// Create and register echo service
 	echoServer := echo.NewEchoServer()
-	bridge.RegisterService(&echo.EchoService_ServiceDesc, echoServer)
-	reflection.Register(bridge)
+	mqttBridge.RegisterService(&echo.EchoService_ServiceDesc, echoServer)
+	reflection.Register(mqttBridge)
 
-	// Wait for interrupt signal
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan

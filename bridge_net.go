@@ -16,6 +16,7 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc/resolver"
 )
 
@@ -51,6 +52,16 @@ type MQTTNetBridge struct {
 	// Add mutex and closed flag for safe shutdown
 	closeMu sync.Mutex
 	closed  bool
+
+	maxConns         int
+	rateLimiter      *rate.Limiter
+	readBufferSize   int
+	suspendTimeout   time.Duration
+	acceptTimeout    time.Duration
+	shutdownTimeout  time.Duration
+	clientConns      map[string]*MQTTNetBridgeConn
+	clientConnsMu    sync.RWMutex
+	closeOnce        sync.Once
 }
 
 // MQTTAddr implements net.Addr for MQTT connections
@@ -143,9 +154,24 @@ func NewMQTTNetBridge(mqttClient mqtt.Client, bridgeID string, opts ...BridgeOpt
 		logger:          zap.NewNop(),
 		mqttClient:      mqttClient,
 		cleanUpInterval: defaultCleanUpInterval,
+		rateLimit:       defaultRateLimit,
+		rateBurst:       defaultRateBurst,
+		maxConns:        defaultConnLimit,
+		readBufferSize:  defaultReadBufferSize,
+		suspendTimeout:  defaultSuspendTimeout,
+		shutdownTimeout: 10 * time.Second,
 	}
 	for _, opt := range opts {
 		opt(cfg)
+	}
+	if cfg.readBufferSize <= 0 {
+		cfg.readBufferSize = defaultReadBufferSize
+	}
+	if cfg.suspendTimeout <= 0 {
+		cfg.suspendTimeout = defaultSuspendTimeout
+	}
+	if cfg.maxConns <= 0 {
+		cfg.maxConns = defaultConnLimit
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -158,11 +184,21 @@ func NewMQTTNetBridge(mqttClient mqtt.Client, bridgeID string, opts ...BridgeOpt
 		rootTopic:      cfg.rootTopic,
 		rootTopicParts: strings.Split(cfg.rootTopic, "/"),
 		qos:            cfg.qos,
-		acceptCh:       make(chan *MQTTNetBridgeConn, 100),
+		acceptCh:       make(chan *MQTTNetBridgeConn, cfg.maxConns),
 		ctx:            ctx,
 		cancel:         cancel,
 		hooks:          &BridgeHooks{logger: cfg.logger},
 		proxyAddr:      cfg.proxyAddr,
+		maxConns:       cfg.maxConns,
+		rateLimiter:    rate.NewLimiter(rate.Limit(cfg.rateLimit), cfg.rateBurst),
+		readBufferSize: cfg.readBufferSize,
+		suspendTimeout: cfg.suspendTimeout,
+		acceptTimeout:   30 * time.Second,
+		shutdownTimeout: cfg.shutdownTimeout,
+		clientConns:     make(map[string]*MQTTNetBridgeConn),
+	}
+	if bridge.shutdownTimeout <= 0 {
+		bridge.shutdownTimeout = 10 * time.Second
 	}
 
 	// Initialize session manager
@@ -171,14 +207,52 @@ func NewMQTTNetBridge(mqttClient mqtt.Client, bridgeID string, opts ...BridgeOpt
 	// Subscribe to handshake requests
 	handshakeTopic := fmt.Sprintf(handshakeRequestTopic, bridge.rootTopic, bridge.bridgeID, "+")
 	token := bridge.mqttClient.Subscribe(handshakeTopic, bridge.qos, bridge.handleHandshake)
-	if token.Wait() && token.Error() != nil {
+	if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
 		bridge.logger.Error("Failed to subscribe to handshake topic",
 			zap.String("topic", handshakeTopic),
-			zap.Error(token.Error()))
+			zap.Error(err))
 		return nil
 	}
 
 	return bridge
+}
+
+// CloseAllClientConnections closes active client-side connections so callers can re-dial after reconnect.
+func (b *MQTTNetBridge) CloseAllClientConnections() {
+	b.clientConnsMu.Lock()
+	conns := make([]*MQTTNetBridgeConn, 0, len(b.clientConns))
+	for _, conn := range b.clientConns {
+		conns = append(conns, conn)
+	}
+	b.clientConns = make(map[string]*MQTTNetBridgeConn)
+	b.clientConnsMu.Unlock()
+
+	for _, conn := range conns {
+		conn.Close()
+	}
+}
+
+func (b *MQTTNetBridge) registerClientConn(sessionID string, conn *MQTTNetBridgeConn) {
+	b.clientConnsMu.Lock()
+	b.clientConns[sessionID] = conn
+	b.clientConnsMu.Unlock()
+}
+
+func (b *MQTTNetBridge) unregisterClientConn(sessionID string) {
+	b.clientConnsMu.Lock()
+	delete(b.clientConns, sessionID)
+	b.clientConnsMu.Unlock()
+}
+
+func (b *MQTTNetBridge) activeSessionCount() int {
+	sessions := b.sessionManager.GetAllSessions()
+	count := 0
+	for _, s := range sessions {
+		if s.State == BridgeSessionStateActive {
+			count++
+		}
+	}
+	return count
 }
 
 // Accept implements net.Listener.Accept
@@ -246,41 +320,58 @@ func (b *MQTTNetBridge) Accept() (net.Conn, error) {
 	}
 }
 
-// Close implements net.Listener.Close
+// Close implements net.Listener.Close using the configured shutdown timeout.
 func (b *MQTTNetBridge) Close() error {
-	b.closeMu.Lock()
-	if b.closed {
+	ctx, cancel := context.WithTimeout(context.Background(), b.shutdownTimeout)
+	defer cancel()
+	return b.CloseWithContext(ctx)
+}
+
+// CloseWithContext gracefully shuts down the network bridge.
+func (b *MQTTNetBridge) CloseWithContext(ctx context.Context) error {
+	var closeErr error
+	b.closeOnce.Do(func() {
+		b.closeMu.Lock()
+		if b.closed {
+			b.closeMu.Unlock()
+			return
+		}
+		b.closed = true
 		b.closeMu.Unlock()
-		return nil
-	}
-	b.closed = true
-	b.closeMu.Unlock()
 
-	b.logger.Info("Closing MQTT bridge", zap.String("bridgeID", b.bridgeID))
-	b.cancel() // Cancel the context
+		b.logger.Info("Closing MQTT bridge", zap.String("bridgeID", b.bridgeID))
+		b.cancel()
 
-	// Get all sessions first
-	sessions := b.sessionManager.GetAllSessions()
+		b.CloseAllClientConnections()
 
-	// Suspend all active sessions
-	for _, session := range sessions {
-		// Mark as suspended in memory and trigger hooks
-		if session.State == BridgeSessionStateActive {
-			if err := b.sessionManager.SuspendSession(session.ID, session.ClientID); err != nil {
-				b.logger.Error("Failed to suspend session during shutdown",
-					zap.String("sessionID", session.ID),
-					zap.Error(err))
+		sessions := b.sessionManager.GetAllSessions()
+		for _, session := range sessions {
+			if session.State == BridgeSessionStateActive {
+				if err := b.sessionManager.SuspendSession(session.ID, session.ClientID); err != nil {
+					b.logger.Error("Failed to suspend session during shutdown",
+						zap.String("sessionID", session.ID),
+						zap.Error(err))
+				}
 			}
 		}
-	}
 
-	// Unsubscribe from handshake topic
-	handshakeTopic := fmt.Sprintf(handshakeRequestTopic, b.rootTopic, b.bridgeID, "+")
-	token := b.mqttClient.Unsubscribe(handshakeTopic)
-	token.Wait()
+		handshakeTopic := fmt.Sprintf(handshakeRequestTopic, b.rootTopic, b.bridgeID, "+")
+		token := b.mqttClient.Unsubscribe(handshakeTopic)
+		if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
+			closeErr = err
+			b.logger.Warn("Failed to unsubscribe handshake topic during shutdown", zap.Error(err))
+		}
 
-	close(b.acceptCh)
-	return nil
+		close(b.acceptCh)
+		b.sessionManager.Close()
+
+		select {
+		case <-ctx.Done():
+			closeErr = ctx.Err()
+		default:
+		}
+	})
+	return closeErr
 }
 
 // Addr implements net.Listener.Addr
@@ -524,6 +615,12 @@ func (c *MQTTNetBridgeConn) SetWriteDeadline(t time.Time) error {
 // handleIncomingData processes incoming MQTT messages
 func (b *MQTTNetBridge) handleIncomingData(client mqtt.Client, msg mqtt.Message) {
 	payload := b.hooks.OnMessageReceived(msg.Payload())
+	if len(payload) > MaxPayloadSize {
+		b.logger.Error("Payload exceeds maximum size",
+			zap.String("topic", msg.Topic()),
+			zap.Int("bytes", len(payload)))
+		return
+	}
 
 	b.logger.Debug("Received incoming data",
 		zap.String("topic", msg.Topic()),
@@ -549,9 +646,14 @@ func (b *MQTTNetBridge) handleIncomingData(client mqtt.Client, msg mqtt.Message)
 		b.logger.Debug("Forwarded data to connection",
 			zap.String("sessionID", sessionID),
 			zap.Int("bytes", len(payload)))
-	default:
-		b.logger.Warn("Read buffer full, dropping message",
-			zap.String("session", sessionID))
+	case <-session.Connection.ctx.Done():
+		b.logger.Debug("Connection closed while waiting to forward data",
+			zap.String("sessionID", sessionID))
+	case <-b.ctx.Done():
+	case <-time.After(defaultReadBufferTimeout):
+		b.logger.Warn("Read buffer backpressure timeout, closing connection",
+			zap.String("sessionID", sessionID))
+		session.Connection.Close()
 	}
 }
 
@@ -563,7 +665,7 @@ func (b *MQTTNetBridge) createNewConnection(sessionID string) *MQTTNetBridgeConn
 		cancel:     cancel,
 		bridge:     b,
 		sessionID:  sessionID,
-		readBuf:    make(chan []byte, 100),
+		readBuf:    make(chan []byte, b.readBufferSize),
 		localAddr:  b.Addr(),
 		remoteAddr: &MQTTAddr{network: "mqtt", address: sessionID},
 		upTopic:    fmt.Sprintf(sessionUpTopic, b.rootTopic, b.bridgeID, sessionID),
@@ -574,10 +676,10 @@ func (b *MQTTNetBridge) createNewConnection(sessionID string) *MQTTNetBridgeConn
 
 	// Subscribe to session up topic for server with QoS 1 to ensure delivery
 	token := b.mqttClient.Subscribe(conn.upTopic, b.qos, b.handleIncomingData)
-	if token.Wait() && token.Error() != nil {
+	if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
 		b.logger.Error("Failed to subscribe to session topic",
 			zap.String("topic", conn.upTopic),
-			zap.Error(token.Error()))
+			zap.Error(err))
 		return nil
 	}
 
@@ -629,10 +731,18 @@ func (b *MQTTNetBridge) Dial(ctx context.Context, targetBridgeID string, opts ..
 		}
 	}
 
+	keepSubscription := false
+	defer func() {
+		if !keepSubscription {
+			token := b.mqttClient.Unsubscribe(responseTopic)
+			_ = waitMQTTToken(token, defaultMQTTPublishTimeout)
+		}
+	}()
+
 	// Subscribe to response topic
 	token := b.mqttClient.Subscribe(responseTopic, b.qos, handler)
-	if token.Wait() && token.Error() != nil {
-		return nil, fmt.Errorf("handshake subscribe failed: %v", token.Error())
+	if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
+		return nil, fmt.Errorf("handshake subscribe failed: %w", err)
 	}
 
 	// Send handshake message
@@ -643,8 +753,8 @@ func (b *MQTTNetBridge) Dial(ctx context.Context, targetBridgeID string, opts ..
 	}
 
 	token = b.mqttClient.Publish(handshakeTopic, b.qos, false, UnsafeBytes(msg))
-	if token.Wait() && token.Error() != nil {
-		return nil, fmt.Errorf("handshake publish failed: %v", token.Error())
+	if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
+		return nil, fmt.Errorf("handshake publish failed: %w", err)
 	}
 
 	// Wait for response
@@ -684,7 +794,7 @@ func (b *MQTTNetBridge) Dial(ctx context.Context, targetBridgeID string, opts ..
 				cancel:     cancel,
 				bridge:     b,
 				sessionID:  sessionID,
-				readBuf:    make(chan []byte, 100),
+				readBuf:    make(chan []byte, b.readBufferSize),
 				localAddr:  b.Addr(),
 				remoteAddr: &MQTTAddr{network: "mqtt", address: targetBridgeID},
 				upTopic:    upTopic,
@@ -705,21 +815,25 @@ func (b *MQTTNetBridge) Dial(ctx context.Context, targetBridgeID string, opts ..
 
 			// Subscribe to session messages
 			token = b.mqttClient.Subscribe(conn.downTopic, b.qos, b.handleIncomingData)
-			if token.Wait() && token.Error() != nil {
+			if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
 				conn.Close()
-				return nil, fmt.Errorf("session subscribe failed: %v", token.Error())
+				return nil, fmt.Errorf("session subscribe failed: %w", err)
 			}
 
 			conn.connMu.Lock()
 			conn.connected = true
 			conn.connMu.Unlock()
 
+			keepSubscription = true
+			b.registerClientConn(sessionID, conn)
+
 			go func() {
 				for {
 					select {
 					case resp := <-conn.respChan:
-						conn.bridge.sessionManager.HandleLifecycleMessage(resp.payload, resp.topic)
+						conn.bridge.HandleLifecycleMessage(resp.payload, resp.topic)
 					case <-conn.ctx.Done():
+						b.unregisterClientConn(sessionID)
 						return
 					}
 				}
@@ -772,56 +886,31 @@ func (b *MQTTNetBridge) SuspendSession(sessionID string) error {
 	responseTopic := fmt.Sprintf(handshakeRequestTopic, b.rootTopic, session.Connection.remoteAddr, b.clientID)
 	suspendPayload := fmt.Sprintf("%s:%s", suspendMsg, sessionID)
 
+	suspendCh, unregister := b.sessionManager.RegisterSuspendWaiter(sessionID)
+	defer unregister()
+
 	// Send suspend message to the server bridge
 	token := b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(suspendPayload))
-	if token.Wait() && token.Error() != nil {
+	if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
 		b.logger.Error("Failed to send suspend message",
 			zap.String("sessionID", sessionID),
-			zap.Error(token.Error()))
-		return NewBridgeError("suspend", "failed to send suspend message", token.Error())
-	}
-
-	// Subscribe to suspend response
-	suspendResponseTopic := fmt.Sprintf(handshakeResponseTopic, b.rootTopic, session.Connection.remoteAddr, b.clientID)
-	done := make(chan error, 1)
-
-	token = b.mqttClient.Subscribe(suspendResponseTopic, b.qos, func(c mqtt.Client, m mqtt.Message) {
-		b.logger.Debug("Received suspend response",
-			zap.String("topic", m.Topic()),
-			zap.String("payload", string(m.Payload())))
-
-		msgParts := strings.Split(string(m.Payload()), ":")
-		if len(msgParts) > 0 && msgParts[0] == "error" {
-			done <- NewSessionNotFoundError(sessionID)
-			return
-		}
-		done <- nil
-	})
-	defer b.mqttClient.Unsubscribe(suspendResponseTopic)
-
-	if token.Wait() && token.Error() != nil {
-		b.logger.Error("Failed to subscribe to suspend response",
-			zap.String("sessionID", sessionID),
-			zap.Error(token.Error()))
-		return NewBridgeError("suspend", "failed to subscribe to suspend topic", token.Error())
+			zap.Error(err))
+		return NewBridgeError("suspend", "failed to send suspend message", err)
 	}
 
 	// Wait for suspend acknowledgment with timeout
 	select {
-	case err := <-done:
-		if err != nil {
-			b.logger.Error("Suspend request failed",
-				zap.String("sessionID", sessionID),
-				zap.Error(err))
+	case <-suspendCh:
+		if err := b.sessionManager.SuspendSession(sessionID, session.ClientID); err != nil {
 			return err
 		}
-		b.sessionManager.SuspendSession(sessionID, session.ClientID)
 		b.logger.Info("Session suspended successfully", zap.String("sessionID", sessionID))
 		return nil
-	case <-time.After(100 * time.Millisecond):
-		b.logger.Info("Session suspend request timed out, assuming success",
-			zap.String("sessionID", sessionID))
-		return nil
+	case <-time.After(b.suspendTimeout):
+		b.logger.Error("Suspend acknowledgment timed out",
+			zap.String("sessionID", sessionID),
+			zap.Duration("timeout", b.suspendTimeout))
+		return NewBridgeError("suspend", "suspend ack timeout", nil)
 	}
 }
 
@@ -928,6 +1017,11 @@ func isClosedConnError(err error) bool {
 
 // handleHandshake processes incoming handshake messages
 func (b *MQTTNetBridge) handleHandshake(client mqtt.Client, msg mqtt.Message) {
+	if b.rateLimiter != nil && !b.rateLimiter.Allow() {
+		b.logger.Warn("Handshake rate limit exceeded", zap.String("topic", msg.Topic()))
+		return
+	}
+
 	startTime := time.Now()
 	payload := msg.Payload()
 	payload = b.hooks.OnMessageReceived(payload)
@@ -961,6 +1055,11 @@ func (b *MQTTNetBridge) handleHandshake(client mqtt.Client, msg mqtt.Message) {
 
 	switch msgType {
 	case connectMsg:
+		if b.activeSessionCount() >= b.maxConns {
+			b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(fmt.Sprintf("%s:%s", errorMsg, ErrMaxSessions.Message)))
+			return
+		}
+
 		timeout, err := time.ParseDuration(msgParts[1])
 		if err != nil {
 			timeout = defaultSessionTimeout
@@ -999,6 +1098,15 @@ func (b *MQTTNetBridge) handleHandshake(client mqtt.Client, msg mqtt.Message) {
 
 		if session.State != BridgeSessionStateSuspended {
 			b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(fmt.Sprintf("%s:%s", errorMsg, errSessionActive)))
+			return
+		}
+
+		if session.ClientID != "" && session.ClientID != clientID {
+			b.logger.Warn("Unauthorized resume attempt",
+				zap.String("sessionID", sessionID),
+				zap.String("sessionClientID", session.ClientID),
+				zap.String("requestingClientID", clientID))
+			b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(fmt.Sprintf("%s:%s", errorMsg, errUnauthorized)))
 			return
 		}
 
@@ -1043,10 +1151,11 @@ func (b *MQTTNetBridge) handleHandshake(client mqtt.Client, msg mqtt.Message) {
 		}
 
 		token := b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(fmt.Sprintf("%s:%s", suspendAckMsg, sessionID)))
-		if ok := token.Wait(); !ok {
+		if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
 			b.logger.Error("Error sending suspend ack",
 				zap.String("topic", responseTopic),
-				zap.String("sessionID", sessionID))
+				zap.String("sessionID", sessionID),
+				zap.Error(err))
 			return
 		}
 
@@ -1075,10 +1184,11 @@ func (b *MQTTNetBridge) handleHandshake(client mqtt.Client, msg mqtt.Message) {
 
 		// Send disconnect acknowledgment
 		token := b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(fmt.Sprintf("%s:%s", disconnectAckMsg, sessionID)))
-		if ok := token.Wait(); !ok {
+		if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
 			b.logger.Error("Error sending disconnect ack",
 				zap.String("topic", responseTopic),
-				zap.String("sessionID", sessionID))
+				zap.String("sessionID", sessionID),
+				zap.Error(err))
 			return
 		}
 
@@ -1095,22 +1205,37 @@ func (b *MQTTNetBridge) handleNewConnection(conn *MQTTNetBridgeConn, clientID st
 	if err != nil {
 		errMsg := fmt.Sprintf("%s:%s", errorMsg, err.Error())
 		b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(errMsg))
+		conn.Close()
 		return
 	}
 
-	// Send connection acknowledgment
-	ackMsg := fmt.Sprintf("%s:%s:%s:%s", ack, conn.sessionID, conn.upTopic, conn.downTopic)
-	b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(ackMsg))
-
-	// Queue for Accept
+	// Queue for Accept before acknowledging the client
 	select {
 	case b.acceptCh <- conn:
-		conn.connMu.Lock()
-		conn.connected = true
-		conn.connMu.Unlock()
-	default:
-		b.logger.Warn("Accept channel full, dropping connection",
+	case <-time.After(b.acceptTimeout):
+		b.logger.Warn("Accept channel full, rejecting connection",
 			zap.String("sessionID", conn.sessionID))
+		b.sessionManager.RemoveSession(conn.sessionID)
+		errMsg := fmt.Sprintf("%s:%s", errorMsg, ErrMaxSessions.Message)
+		b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(errMsg))
+		conn.Close()
+		return
+	case <-b.ctx.Done():
+		conn.Close()
+		return
+	}
+
+	conn.connMu.Lock()
+	conn.connected = true
+	conn.connMu.Unlock()
+
+	// Send connection acknowledgment only after the connection is queued
+	ackMsg := fmt.Sprintf("%s:%s:%s:%s", ack, conn.sessionID, conn.upTopic, conn.downTopic)
+	token := b.mqttClient.Publish(responseTopic, b.qos, false, UnsafeBytes(ackMsg))
+	if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
+		b.logger.Error("Failed to send connection ack",
+			zap.String("sessionID", conn.sessionID),
+			zap.Error(err))
 		conn.Close()
 	}
 }
@@ -1167,8 +1292,8 @@ func (b *MQTTNetBridge) DisconnectSession(sessionID string) error {
 	requestTopic := fmt.Sprintf(handshakeRequestTopic, b.rootTopic, session.Connection.remoteAddr.String(), b.clientID)
 	msg := fmt.Sprintf("%s:%s", disconnectMsg, sessionID)
 	token := b.mqttClient.Publish(requestTopic, b.qos, false, []byte(msg))
-	if token.Wait() && token.Error() != nil {
-		return NewBridgeError("disconnect", "disconnect request failed", token.Error())
+	if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
+		return NewBridgeError("disconnect", "disconnect request failed", err)
 	}
 
 	return b.sessionManager.DisconnectSession(sessionID)
@@ -1192,12 +1317,7 @@ func (b *MQTTNetBridge) HandleLifecycleMessage(payload []byte, topic string) {
 		b.logger.Debug("Received suspend ack",
 			zap.String("sessionID", sessionID))
 
-		err := b.sessionManager.SuspendSession(sessionID, b.clientID)
-		if err != nil {
-			b.logger.Error("Failed to suspend session",
-				zap.String("sessionID", sessionID),
-				zap.Error(err))
-		}
+		b.sessionManager.NotifySuspendAck(sessionID)
 
 	case resumeAckMsg:
 		if len(msgParts) < 2 {
