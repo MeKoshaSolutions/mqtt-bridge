@@ -10,8 +10,9 @@ import (
 )
 
 var (
-	MaxFragmentSize = 10 * 1024 // 10KB per fragment
-	HeaderSize      = 16        // Fixed header size
+	MaxFragmentSize = 10 * 1024       // 10KB per fragment
+	MaxPayloadSize  = 4 * 1024 * 1024 // 4MB max frame payload before unmarshal
+	HeaderSize      = 16              // Fixed header size
 
 	// Pool for frame marshaling
 	frameBufferPool = sync.Pool{

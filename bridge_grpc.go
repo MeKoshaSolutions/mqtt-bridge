@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"io"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,9 +47,26 @@ type MQTTBridge struct {
 
 	// Timeout for session
 	timeout time.Duration
+	qos     byte
 
-	// Add fields for tracking service info
+	maxPayloadSize int
+	workerSem      chan struct{}
+
+	fragmentMu sync.Mutex
+	fragments  map[string]*fragmentManager
+
 	serviceInfo map[string]grpc.ServiceInfo
+
+	subscriptions   []string
+	subscriptionsMu sync.Mutex
+
+	dedup           *messageDedup
+	shutdownTimeout time.Duration
+	activeWorkers   sync.WaitGroup
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closeOnce sync.Once
 }
 
 type serviceInfo struct {
@@ -78,6 +96,7 @@ type SessionEventHandler func(session *Session, event SessionEvent)
 // Session represents an active MQTT-GRPC bridge session
 type Session struct {
 	ID          string
+	MQTTClientID string
 	ServiceName string
 	LastActive  time.Time
 	State       SessionState
@@ -250,30 +269,40 @@ func (b *MQTTBridge) subscribeToService(serviceName string, info *serviceInfo) e
 	// Subscribe to unary methods
 	for methodName := range info.methods {
 		topic := BuildTopicPath(pkg, svc, methodName, "+", topicDown)
-		token := b.mqttClient.Subscribe(topic, 1, b.handleMessage)
-		if token.Wait() && token.Error() != nil {
-			return fmt.Errorf("failed to subscribe to %s: %v", topic, token.Error())
+		token := b.mqttClient.Subscribe(topic, b.qos, b.handleMessage)
+		if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
+			return fmt.Errorf("failed to subscribe to %s: %w", topic, err)
 		}
+		b.trackSubscription(topic)
 		b.logger.Info("Subscribed to method",
 			zap.String("topic", topic),
 			zap.String("service", serviceName),
-			zap.String("method", methodName))
+			zap.String("method", methodName),
+			zap.Uint8("qos", b.qos))
 	}
 
 	// Subscribe to streaming methods
 	for streamName := range info.streams {
 		topic := BuildTopicPath(pkg, svc, streamName, "+", topicDown)
-		token := b.mqttClient.Subscribe(topic, 1, b.handleMessage)
-		if token.Wait() && token.Error() != nil {
-			return fmt.Errorf("failed to subscribe to %s: %v", topic, token.Error())
+		token := b.mqttClient.Subscribe(topic, b.qos, b.handleMessage)
+		if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
+			return fmt.Errorf("failed to subscribe to %s: %w", topic, err)
 		}
+		b.trackSubscription(topic)
 		b.logger.Info("Subscribed to stream",
 			zap.String("topic", topic),
 			zap.String("service", serviceName),
-			zap.String("stream", streamName))
+			zap.String("stream", streamName),
+			zap.Uint8("qos", b.qos))
 	}
 
 	return nil
+}
+
+func (b *MQTTBridge) trackSubscription(topic string) {
+	b.subscriptionsMu.Lock()
+	b.subscriptions = append(b.subscriptions, topic)
+	b.subscriptionsMu.Unlock()
 }
 
 // Handle incoming MQTT messages
@@ -286,6 +315,15 @@ func (b *MQTTBridge) handleMessage(client mqtt.Client, msg mqtt.Message) {
 
 	// Ignore messages in the 'up' direction (they are responses)
 	if direction == topicUp {
+		return
+	}
+
+	payload := msg.Payload()
+	if len(payload) > b.maxPayloadSize {
+		b.logger.Error("Payload exceeds maximum size",
+			zap.String("topic", msg.Topic()),
+			zap.Int("bytes", len(payload)))
+		b.sendError(pkg, service, method, sessionID, status.Error(codes.ResourceExhausted, "payload too large"))
 		return
 	}
 
@@ -302,40 +340,102 @@ func (b *MQTTBridge) handleMessage(client mqtt.Client, msg mqtt.Message) {
 		return
 	}
 
-	// Create or get session
-	session := b.getOrCreateSession(sessionID, serviceName)
+	optsReader := client.OptionsReader()
+	mqttClientID := (&optsReader).ClientID()
 
-	// Parse the frame
-	frame, err := UnmarshalFrame(msg.Payload())
+	session, err := b.getOrCreateSession(sessionID, serviceName, mqttClientID)
+	if err != nil {
+		b.sendError(pkg, service, method, sessionID, status.Error(codes.PermissionDenied, err.Error()))
+		return
+	}
+
+	frame, err := UnmarshalFrame(payload)
 	if err != nil {
 		b.logger.Error("Failed to unmarshal frame", zap.Error(err))
 		b.sendError(pkg, service, method, sessionID, status.Error(codes.Internal, "failed to unmarshal frame"))
 		return
 	}
 
-	// Handle based on message type
-	switch frame.Header.Type {
-	case MessageTypeData:
-		if methodDesc, ok := svcInfo.methods[method]; ok {
-			go b.handleUnaryCall(pkg, service, methodDesc, session, frame)
-		} else if streamDesc, ok := svcInfo.streams[method]; ok {
-			go b.handleStreamMessage(pkg, service, streamDesc, session, frame)
-		} else {
-			b.sendError(pkg, service, method, sessionID, status.Error(codes.NotFound, "method not found"))
+	if frame.Header.FragmentTotal > 1 {
+		data, complete, fragErr := b.addSessionFragment(sessionID, frame.Header, frame.Data)
+		if fragErr != nil {
+			b.logger.Error("Fragment error", zap.Error(fragErr))
+			b.sendError(pkg, service, method, sessionID, status.Error(codes.Internal, fragErr.Error()))
+			return
 		}
-
-	case MessageTypeStreamInit:
-		if streamDesc, ok := svcInfo.streams[method]; ok {
-			go b.handleStreamInit(pkg, service, streamDesc, session, frame)
-		} else {
-			b.sendError(pkg, service, method, sessionID, status.Error(codes.NotFound, "stream not found"))
+		if !complete {
+			return
 		}
+		frame.Data = data
+		frame.Header.FragmentTotal = 1
+		frame.Header.FragmentSeq = 0
+	}
 
-	case MessageTypeStreamEnd:
-		if streamDesc, ok := svcInfo.streams[method]; ok {
-			go b.handleStreamEnd(pkg, service, streamDesc, session, frame)
+	if b.dedup != nil && frame.Header.Type == MessageTypeData {
+		key := dedupKey(sessionID, method, frame.Header.StreamID)
+		if b.dedup.mark(key, frame.Header.SequenceNumber) {
+			b.logger.Debug("Ignoring duplicate MQTT message",
+				zap.String("sessionID", sessionID),
+				zap.String("method", method),
+				zap.Uint64("sequence", frame.Header.SequenceNumber))
+			return
 		}
 	}
+
+	b.dispatchMessage(pkg, service, method, sessionID, svcInfo, session, frame)
+}
+
+func (b *MQTTBridge) dispatchMessage(pkg, service, method, sessionID string, svcInfo *serviceInfo, session *Session, frame Frame) {
+	select {
+	case b.workerSem <- struct{}{}:
+	default:
+		b.sendError(pkg, service, method, sessionID, status.Error(codes.ResourceExhausted, "server busy"))
+		return
+	}
+
+	b.activeWorkers.Add(1)
+	go func() {
+		defer func() {
+			<-b.workerSem
+			b.activeWorkers.Done()
+		}()
+
+		switch frame.Header.Type {
+		case MessageTypeData:
+			if methodDesc, ok := svcInfo.methods[method]; ok {
+				b.handleUnaryCall(pkg, service, methodDesc, session, frame)
+			} else if streamDesc, ok := svcInfo.streams[method]; ok {
+				b.handleStreamMessage(pkg, service, streamDesc, session, frame)
+			} else {
+				b.sendError(pkg, service, method, sessionID, status.Error(codes.NotFound, "method not found"))
+			}
+		case MessageTypeStreamInit:
+			if streamDesc, ok := svcInfo.streams[method]; ok {
+				b.handleStreamInit(pkg, service, streamDesc, session, frame)
+			} else {
+				b.sendError(pkg, service, method, sessionID, status.Error(codes.NotFound, "stream not found"))
+			}
+		case MessageTypeStreamEnd:
+			if streamDesc, ok := svcInfo.streams[method]; ok {
+				b.handleStreamEnd(pkg, service, streamDesc, session, frame)
+			}
+		}
+	}()
+}
+
+func (b *MQTTBridge) addSessionFragment(sessionID string, header *Header, data []byte) ([]byte, bool, error) {
+	b.fragmentMu.Lock()
+	defer b.fragmentMu.Unlock()
+
+	if b.fragments == nil {
+		b.fragments = make(map[string]*fragmentManager)
+	}
+	fm, exists := b.fragments[sessionID]
+	if !exists {
+		fm = newFragmentManager(b.timeout)
+		b.fragments[sessionID] = fm
+	}
+	return fm.addFragment(header, data)
 }
 
 // Send a response message
@@ -343,9 +443,8 @@ func (b *MQTTBridge) sendResponse(pkg, service, method, sessionID string, frame 
 	topic := BuildTopicPath(pkg, service, method, sessionID, topicUp)
 
 	data := frame.Marshal()
-	token := b.mqttClient.Publish(topic, 1, false, data)
-	token.Wait()
-	return token.Error()
+	token := b.mqttClient.Publish(topic, b.qos, false, data)
+	return waitMQTTToken(token, defaultMQTTPublishTimeout)
 }
 
 // Send an error message
@@ -491,30 +590,32 @@ func (s *Session) Close() {
 }
 
 // Now let's update the bridge's session management
-func (b *MQTTBridge) getOrCreateSession(sessionID, serviceName string) *Session {
+func (b *MQTTBridge) getOrCreateSession(sessionID, serviceName, mqttClientID string) (*Session, error) {
 	b.sessionMu.Lock()
 	defer b.sessionMu.Unlock()
 
-	// Check for existing session
 	if session, exists := b.sessions[sessionID]; exists {
+		if session.MQTTClientID != "" && mqttClientID != "" && session.MQTTClientID != mqttClientID {
+			return nil, fmt.Errorf("session owned by another client")
+		}
+		if mqttClientID != "" && session.MQTTClientID == "" {
+			session.MQTTClientID = mqttClientID
+		}
 		session.UpdateActivity("")
-		return session
+		return session, nil
 	}
 
-	// Create new session with event handler
 	session := NewSession(sessionID, serviceName, func(s *Session, event SessionEvent) {
 		b.handleSessionEvent(s, event)
 	})
+	session.MQTTClientID = mqttClientID
 
 	if b.sessions == nil {
 		b.sessions = make(map[string]*Session)
 	}
 	b.sessions[sessionID] = session
 
-	// Start session cleanup goroutine
-	go b.monitorSession(sessionID)
-
-	return session
+	return session, nil
 }
 
 // handleSessionEvent processes session lifecycle events
@@ -543,25 +644,39 @@ func (b *MQTTBridge) handleSessionEvent(session *Session, event SessionEvent) {
 	}
 }
 
-// monitorSession watches for session timeout
-func (b *MQTTBridge) monitorSession(sessionID string) {
-	ticker := time.NewTicker(b.timeout / 2)
-	defer ticker.Stop()
+func (b *MQTTBridge) startSessionJanitor() {
+	interval := b.timeout / 2
+	if interval <= 0 {
+		interval = defaultGRPCTimeout / 2
+	}
 
-	for range ticker.C {
-		b.sessionMu.RLock()
-		session, exists := b.sessions[sessionID]
-		if !exists {
-			b.sessionMu.RUnlock()
-			return
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				b.cleanupExpiredSessions()
+			case <-b.ctx.Done():
+				return
+			}
 		}
+	}()
+}
 
+func (b *MQTTBridge) cleanupExpiredSessions() {
+	b.sessionMu.Lock()
+	expired := make([]string, 0)
+	for id, session := range b.sessions {
 		if time.Since(session.LastActive) > b.timeout {
-			b.sessionMu.RUnlock()
-			b.closeSession(sessionID)
-			return
+			expired = append(expired, id)
 		}
-		b.sessionMu.RUnlock()
+	}
+	b.sessionMu.Unlock()
+
+	for _, id := range expired {
+		b.closeSession(id)
 	}
 }
 
@@ -581,11 +696,19 @@ func (b *MQTTBridge) closeSession(sessionID string) {
 
 // handleUnaryCall processes a unary RPC call
 func (b *MQTTBridge) handleUnaryCall(pkg, service string, methodDesc *grpc.MethodDesc, session *Session, frame Frame) {
-	ctx := context.Background()
-	serviceImpl := b.servicesRW[fmt.Sprintf("%s.%s", pkg, service)].serviceImpl
+	ctx, cancel := context.WithTimeout(session.cancelCtx, b.timeout)
+	defer cancel()
+
+	b.servicesRWMutex.RLock()
+	svcInfo, exists := b.servicesRW[fmt.Sprintf("%s.%s", pkg, service)]
+	b.servicesRWMutex.RUnlock()
+	if !exists {
+		b.sendError(pkg, service, methodDesc.MethodName, session.ID, status.Error(codes.NotFound, "service not found"))
+		return
+	}
 
 	// Call the handler
-	resp, err := methodDesc.Handler(serviceImpl, ctx, func(req interface{}) error {
+	resp, err := methodDesc.Handler(svcInfo.serviceImpl, ctx, func(req interface{}) error {
 		return proto.Unmarshal(frame.Data, req.(proto.Message))
 	}, nil)
 
@@ -692,15 +815,14 @@ func (b *MQTTBridge) handleStreamMessage(pkg, service string, streamDesc *grpc.S
 		return
 	}
 
-	// Route the message to the stream's receive buffer
 	select {
 	case stream.recvBuf <- &frame:
-		// Message successfully queued
-	default:
-		// Buffer is full, log warning and drop message
-		b.logger.Warn("Stream receive buffer full, dropping message",
+	case <-streamCtx.Context.Done():
+	case <-time.After(defaultReadBufferTimeout):
+		b.logger.Warn("Stream receive buffer backpressure timeout",
 			zap.String("session", session.ID),
 			zap.String("stream", streamCtx.StreamID))
+		session.CloseStream(streamCtx.StreamID)
 	}
 }
 
@@ -730,9 +852,10 @@ type serverStream struct {
 	recvBuf chan *Frame
 
 	// Metadata handling
-	header   metadata.MD
-	trailer  metadata.MD
-	headerMu sync.Mutex
+	header     metadata.MD
+	trailer    metadata.MD
+	headerSent bool
+	headerMu   sync.Mutex
 }
 
 func newServerStream(ctx context.Context, bridge *MQTTBridge, pkg, service, method string, session *Session, streamID string) *serverStream {
@@ -744,9 +867,7 @@ func newServerStream(ctx context.Context, bridge *MQTTBridge, pkg, service, meth
 		method:   method,
 		session:  session,
 		streamID: streamID,
-		recvBuf:  make(chan *Frame, 100), // Buffered channel for receiving messages
-		header:   metadata.MD{},
-		trailer:  metadata.MD{},
+		recvBuf: make(chan *Frame, 100), // Buffered channel for receiving messages
 	}
 }
 
@@ -754,7 +875,7 @@ func (s *serverStream) SetHeader(md metadata.MD) error {
 	s.headerMu.Lock()
 	defer s.headerMu.Unlock()
 
-	if s.header != nil {
+	if s.headerSent {
 		return status.Error(codes.Internal, "header already sent")
 	}
 
@@ -766,7 +887,7 @@ func (s *serverStream) SendHeader(md metadata.MD) error {
 	s.headerMu.Lock()
 	defer s.headerMu.Unlock()
 
-	if s.header != nil {
+	if s.headerSent {
 		return status.Error(codes.Internal, "header already sent")
 	}
 
@@ -800,6 +921,7 @@ func (s *serverStream) SendHeader(md metadata.MD) error {
 	}
 
 	s.header = md
+	s.headerSent = true
 	return nil
 }
 
@@ -868,13 +990,114 @@ func (s *serverStream) RecvMsg(m interface{}) error {
 	}
 }
 
-func NewMQTTBridge(mqttClient mqtt.Client, logger *zap.Logger, timeout time.Duration) *MQTTBridge {
-	return &MQTTBridge{
-		mqttClient:  mqttClient,
-		logger:      logger,
-		servicesRW:  make(map[string]*serviceInfo),
-		sessions:    make(map[string]*Session),
-		serviceInfo: make(map[string]grpc.ServiceInfo),
-		timeout:     timeout,
+func NewMQTTBridge(mqttClient mqtt.Client, logger *zap.Logger, timeout time.Duration, opts ...GRPCBridgeOption) *MQTTBridge {
+	cfg := &GRPCBridgeConfig{
+		logger:          logger,
+		mqttClient:      mqttClient,
+		timeout:         timeout,
+		qos:             defaultQoS,
+		maxPayloadSize:  MaxPayloadSize,
+		maxWorkers:      defaultGRPCMaxWorkers,
+		workerQueueSize: defaultGRPCWorkerQueueSize,
+		dedupEnabled:    true,
+		dedupWindow:     defaultDedupWindow,
+		shutdownTimeout: 10 * time.Second,
 	}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	if cfg.timeout <= 0 {
+		cfg.timeout = defaultGRPCTimeout
+	}
+	if cfg.maxWorkers <= 0 {
+		cfg.maxWorkers = runtime.NumCPU() * 4
+		if cfg.maxWorkers < defaultGRPCMaxWorkers {
+			cfg.maxWorkers = defaultGRPCMaxWorkers
+		}
+	}
+	if cfg.shutdownTimeout <= 0 {
+		cfg.shutdownTimeout = 10 * time.Second
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	bridge := &MQTTBridge{
+		mqttClient:      cfg.mqttClient,
+		logger:          cfg.logger,
+		servicesRW:      make(map[string]*serviceInfo),
+		sessions:        make(map[string]*Session),
+		serviceInfo:     make(map[string]grpc.ServiceInfo),
+		timeout:         cfg.timeout,
+		qos:             cfg.qos,
+		maxPayloadSize:  cfg.maxPayloadSize,
+		workerSem:       make(chan struct{}, cfg.maxWorkers),
+		fragments:       make(map[string]*fragmentManager),
+		shutdownTimeout: cfg.shutdownTimeout,
+		ctx:             ctx,
+		cancel:          cancel,
+	}
+	if cfg.dedupEnabled {
+		bridge.dedup = newMessageDedup(cfg.dedupWindow)
+	}
+
+	bridge.startSessionJanitor()
+	return bridge
+}
+
+// QoS returns the MQTT QoS level used by the gRPC bridge.
+func (b *MQTTBridge) QoS() byte {
+	return b.qos
+}
+
+// Close shuts down the gRPC bridge using the configured shutdown timeout.
+func (b *MQTTBridge) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), b.shutdownTimeout)
+	defer cancel()
+	return b.CloseWithContext(ctx)
+}
+
+// CloseWithContext gracefully shuts down the gRPC bridge.
+func (b *MQTTBridge) CloseWithContext(ctx context.Context) error {
+	var closeErr error
+	b.closeOnce.Do(func() {
+		b.cancel()
+
+		b.sessionMu.RLock()
+		ids := make([]string, 0, len(b.sessions))
+		for id := range b.sessions {
+			ids = append(ids, id)
+		}
+		b.sessionMu.RUnlock()
+
+		for _, id := range ids {
+			b.closeSession(id)
+		}
+
+		b.subscriptionsMu.Lock()
+		topics := append([]string(nil), b.subscriptions...)
+		b.subscriptions = nil
+		b.subscriptionsMu.Unlock()
+
+		for _, topic := range topics {
+			token := b.mqttClient.Unsubscribe(topic)
+			if err := waitMQTTToken(token, defaultMQTTPublishTimeout); err != nil {
+				closeErr = err
+				b.logger.Warn("Failed to unsubscribe during shutdown",
+					zap.String("topic", topic),
+					zap.Error(err))
+			}
+		}
+
+		done := make(chan struct{})
+		go func() {
+			b.activeWorkers.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+			closeErr = ctx.Err()
+		}
+	})
+	return closeErr
 }

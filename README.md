@@ -1,136 +1,186 @@
 # MQTT-Bridge
 
-MQTT-Bridge is a library that allows you to bridge protocols over MQTT, with a focus on gRPC. It provides two implementations:
+MQTT-Bridge bridges protocols over MQTT with a focus on gRPC. It provides two transports:
 
-- Network Bridge: A low-level implementation that allows existing gRPC clients and servers to communicate over MQTT without modification. The network bridge provides a `net.Listener` and `net.Conn` interface.
-- gRPC Bridge: A higher-level implementation that works directly with MQTT messages while maintaining gRPC-style APIs. The gRPC bridge provides a `grpc.ServiceRegistrar` and `grpc.ServiceInfoProvider` interface.
+| Transport | Package API | Best for |
+|---|---|---|
+| **Network Bridge** | `MQTTNetBridge` (`net.Listener` / `net.Conn`) | Production gRPC clients and servers — use standard `grpc.NewClient` / `grpc.Server` |
+| **gRPC Bridge** | `MQTTBridge` (`grpc.ServiceRegistrar`) | MQTT-native services and lightweight unary clients via `GRPCBridgeClient` |
 
-In theory, the network bridge should work with anything that uses the `net.Listener` and `net.Conn` interfaces, such as HTTP servers and other networking libraries.
+The network bridge works with any code that uses `net.Listener` and `net.Conn` (gRPC, HTTP, custom protocols).
 
+## Production recommendation
 
-# Example Overview
+**Use the Network Bridge** for daemon/service deployments that run standard gRPC clients. It provides handshake, suspend/resume, deadlines, and full streaming support.
 
-This example demonstrates how to use mqtt-bridge to enable gRPC-style communication over MQTT. The project includes two different implementations showing how to bridge gRPC and MQTT communications.
+Use the **gRPC Bridge** when you need MQTT-topic-level RPC routing or a lightweight unary client without a full gRPC stack.
 
-## Overview
+See [REMEDIATION_PLAN.md](./REMEDIATION_PLAN.md) for the full architecture review and fix history.
 
-The example implements a simple Echo service with three types of RPCs:
-- Unary calls (simple request-response)
-- Server streaming (server sends multiple responses)
-- Bidirectional streaming (both client and server can send multiple messages)
+---
 
-## Prerequisites
+## Quick start
 
-- Go 1.19 or later
-- An MQTT broker (e.g., Mosquitto) running on localhost:1883
-- Protocol buffer compiler (protoc)
+### Prerequisites
 
-## Service Definition
+- Go 1.23+
+- MQTT broker (e.g. Mosquitto) on `localhost:1883`
+- Broker TLS/ACL configured for production (ops responsibility)
 
-The Echo service is defined in the proto file:
-```proto:example/echo.proto
-startLine: 6
-endLine: 15
-```
+### Network bridge (recommended)
 
-## Implementation Options
+**Server:**
 
-### 1. Network Bridge Implementation
-
-The network bridge provides a low-level network implementation that allows existing gRPC clients and servers to communicate over MQTT without modification.
-
-#### Server Setup
-```go:example/net_bridge/server/main.go
-startLine: 34
-endLine: 45
-```
-
-#### Client Setup
-```go:example/net_bridge/client/main.go
-startLine: 37
-endLine: 55
-```
-
-To run:
 ```bash
-# Start the server
 go run example/net_bridge/server/main.go
+```
 
-# In another terminal, start the client
+**Client:**
+
+```bash
 go run example/net_bridge/client/main.go
 ```
 
-### 2. gRPC Bridge Implementation
+### gRPC bridge
 
-The gRPC bridge provides a higher-level abstraction that works directly with MQTT messages while maintaining gRPC-style APIs.
-
-#### Server Setup
-```go:example/grpc_bridge/server/main.go
-startLine: 33
-endLine: 39
-```
-
-#### Client Setup
-```go:example/grpc_bridge/client/main.go
-startLine: 30
-endLine: 51
-```
-
-To run:
 ```bash
-# Start the server
 go run example/grpc_bridge/server/main.go
-
-# In another terminal, start the client
 go run example/grpc_bridge/client/main.go
 ```
 
-## Service Implementation
+---
 
-The Echo service implements three types of RPCs:
+## Client transport selection
 
-1. Unary Call - Simple request-response:
-```go:example/echo_service.go
-startLine: 23
-endLine: 33
+Use `NewGRPCClientConn` to pick the transport:
+
+```go
+// Network bridge — standard grpc.ClientConn (recommended)
+conn, err := bridge.NewGRPCClientConn(bridge.GRPCClientConfig{
+    MQTTClient:    mqttClient,
+    NetBridge:     netBridge,
+    Transport:     bridge.TransportNetBridge,
+    LocalBridgeID: "my-service-client",
+    Logger:        logger,
+}, "remote-server-id")
+
+// gRPC bridge — MQTT-native unary client
+client := bridge.NewGRPCBridgeClient(mqttClient)
+err := client.InvokeUnary(ctx, "echo", "EchoService", "Echo", sessionID, req, resp)
 ```
 
-2. Server Streaming - Server sends multiple responses:
-```go:example/echo_service.go
-startLine: 36
-endLine: 55
+---
+
+## MQTT configuration (required for daemons)
+
+Always configure Paho with keepalive, reconnect, and bridge connection cleanup:
+
+```go
+var netBridge *bridge.MQTTNetBridge
+
+opts := bridge.DefaultMQTTClientOptions("tcp://broker:1883", clientID)
+opts.SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+    if netBridge != nil {
+        netBridge.CloseAllClientConnections() // unblocks hung gRPC reads after sleep/reconnect
+    }
+})
+
+mqttClient := mqtt.NewClient(opts)
+mqttClient.Connect()
+
+netBridge = bridge.NewMQTTNetBridge(mqttClient, localBridgeID, bridge.WithLogger(logger))
 ```
 
-3. Bidirectional Streaming - Both sides can send messages:
-```go:example/echo_service.go
-startLine: 58
-endLine: 82
+### Defaults (`DefaultMQTTClientOptions`)
+
+| Setting | Value |
+|---|---|
+| Keepalive | 30s |
+| Ping timeout | 10s |
+| Auto-reconnect | on |
+| Connect retry | on |
+| Max reconnect interval | 1m |
+| Write timeout | 10s |
+
+---
+
+## Daemon / service guidance
+
+For long-running Windows/Linux/macOS services:
+
+1. **Use Network Bridge** with `NewGRPCClientConn` and standard gRPC stubs.
+2. **Wire `ConnectionLostHandler`** before `mqtt.NewClient()` to close stale connections after OS sleep/hibernate or broker blips.
+3. **Set RPC deadlines** on every call: `context.WithTimeout(ctx, 30*time.Second)`.
+4. **Retry** gRPC calls or re-create the client connection after `Unavailable` / `net.ErrClosed` errors.
+5. **Do not rely on terminal input** to recover — stale `net.Conn` reads are now closed explicitly on MQTT disconnect.
+
+After MQTT reconnects, call `Dial` again (or create a new `grpc.ClientConn`). The library does not auto re-bind gRPC streams across reconnect.
+
+---
+
+## Configuration options
+
+### Network bridge
+
+| Option | Purpose |
+|---|---|
+| `WithQoS` | MQTT QoS (default 1) |
+| `WithMaxConnections` | Cap concurrent sessions |
+| `WithRateLimit` / `WithRateBurst` | Handshake rate limiting |
+| `WithReadBufferSize` | Per-connection read buffer depth |
+| `WithSuspendTimeout` | Suspend ack wait (default 5s) |
+| `WithShutdownTimeout` | Graceful close timeout |
+
+### gRPC bridge
+
+| Option | Purpose |
+|---|---|
+| `WithGRPCQoS` | MQTT QoS (default 1) |
+| `WithGRPCDedup` | Suppress QoS1 duplicate unary delivery |
+| `WithGRPCDedupWindow` | Dedup cache TTL |
+| `WithGRPCMaxWorkers` | RPC handler concurrency cap |
+| `WithGRPCShutdownTimeout` | Graceful close timeout |
+
+---
+
+## Graceful shutdown
+
+```go
+// Network bridge
+ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+netBridge.CloseWithContext(ctx)
+
+// gRPC bridge
+grpcBridge.Close() // or CloseWithContext(ctx)
 ```
 
-## Key Features
+Both bridges unsubscribe MQTT topics, close sessions, and wait for in-flight handlers (within timeout).
 
-- Seamless conversion between gRPC and MQTT communication
-- Support for all gRPC communication patterns:
-  - Unary calls
-  - Server streaming
-  - Client streaming
-  - Bidirectional streaming
-- Automatic message framing and protocol handling
-- Integration with existing gRPC tooling
-- Choice between network-level and message-level implementations
+---
 
-## Notes
+## Echo service example
 
-- The network bridge implementation is ideal when you want to use existing gRPC code over MQTT
-- The gRPC bridge implementation is better when you want to work directly with MQTT messages while maintaining gRPC-style APIs
-- Both implementations support the full range of gRPC features
-- Ensure your MQTT broker is properly configured and accessible before running the examples
-- The gRPC bridge implementation has not been tested for streaming RPCs, only unary has been tested as of now.
+The `example/` package implements unary, server-streaming, and bidirectional streaming RPCs. See `example/echo.proto` and `example/echo_service.go`.
+
+---
+
+## Testing
+
+Unit tests run without a broker:
+
+```bash
+go test ./... -run 'TestMessageDedup|TestMQTTBridgeCloseWithContext' -count=1
+```
+
+Integration tests (streaming, session lifecycle) require Mosquitto on `localhost:1883` and skip automatically if unavailable:
+
+```bash
+go test ./... -run 'TestNetBridgeGRPCStreaming|TestGRPCBridgeUnaryWithDedup' -count=1
+```
+
+---
 
 ## License
 
-MIT License
-
-## Copyright
-
-Copyright 2024 Golain Systems Private Limited.
+MIT License — Copyright 2024 Golain Systems Private Limited.
